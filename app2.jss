@@ -1,0 +1,201 @@
+const express = require('express');
+const axios = require('axios');
+const cheerio = require('cheerio');
+const crypto = require('crypto');
+const app = express();
+
+// Configuration - USE ENVIRONMENT VARIABLES
+const ZENDESK_SUBDOMAIN = process.env.ZENDESK_SUBDOMAIN || 'elotouchcare';
+const ZENDESK_DOMAIN = process.env.ZENDESK_DOMAIN || `https://${ZENDESK_SUBDOMAIN}.zendesk.com`;
+const OAUTH_CLIENT_ID = process.env.ZENDESK_OAUTH_CLIENT_ID;
+const OAUTH_CLIENT_SECRET = process.env.ZENDESK_OAUTH_CLIENT_SECRET;
+const WEBHOOK_SECRET = process.env.ZENDESKEVM_WEBHOOK_SECRET;
+const ADMIN_SECRET = process.env.ADMIN_SECRET;
+const TARGET_TAG = process.env.TARGET_TAG || 'ev_new_message';
+const PROCESSED_TAG = 'ev_processed'; // Tag to mark tickets as processed
+
+// Updated to the new EV4 Account Approval process Macro ID 
+const MACRO_ID = process.env.MACRO_ID || '45641587141911'; 
+const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID || '31112854673047'; // TS - NA/LATAM group ID
+
+// In-memory cache to prevent duplicate processing within short time windows
+const recentlyProcessed = new Map();
+const PROCESSING_COOLDOWN_MS = 60000; // 1 minute cooldown
+
+// Clean up old entries every 5 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [ticketId, timestamp] of recentlyProcessed.entries()) {
+    if (now - timestamp > PROCESSING_COOLDOWN_MS) {
+      recentlyProcessed.delete(ticketId);
+    }
+  }
+}, 300000);
+
+// Validate required environment variables on startup
+const requiredEnvVars = {
+  ZENDESK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
+  ZENDESK_OAUTH_CLIENT_SECRET: OAUTH_CLIENT_SECRET,
+  ZENDESKEVM_WEBHOOK_SECRET: WEBHOOK_SECRET,
+  ADMIN_SECRET: ADMIN_SECRET
+};
+
+const missingVars = Object.entries(requiredEnvVars).filter(([, v]) => !v).map(([k]) => k);
+if (missingVars.length > 0) {
+  console.error('❌ FATAL: Missing required environment variables!');
+  missingVars.forEach(v => console.error(`   - ${v}: [MISSING]`));
+  process.exit(1);
+}
+
+// Webhook signature verification middleware
+function verifyZendeskSignature(req, res, next) {
+  const signature = req.headers['x-zendesk-webhook-signature'];
+  const timestamp = req.headers['x-zendesk-webhook-signature-timestamp'];
+
+  if (!signature || !timestamp) {
+    console.warn('Webhook rejected: missing signature headers');
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const payload = timestamp + req.rawBody;
+  const expected = crypto
+    .createHmac('sha256', WEBHOOK_SECRET)
+    .update(payload)
+    .digest('base64');
+
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+    console.warn('Webhook rejected: invalid signature');
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  next();
+}
+
+// Admin endpoint auth middleware
+function verifyAdminSecret(req, res, next) {
+  const provided = req.headers['x-admin-secret'];
+  if (!provided || !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(ADMIN_SECRET))) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+}
+
+// Middleware - capture raw body for signature verification
+app.use(express.json({
+  verify: (req, res, buf) => {
+    req.rawBody = buf.toString('utf8');
+  }
+}));
+
+// OAuth token cache
+let cachedToken = null;
+let tokenExpiresAt = 0;
+const TOKEN_REFRESH_BUFFER_MS = 60000; // refresh 60s before actual expiry
+
+async function getAccessToken() {
+  if (cachedToken && Date.now() < tokenExpiresAt) {
+    return cachedToken;
+  }
+
+  const response = await axios.post(`${ZENDESK_DOMAIN}/oauth/tokens`, {
+    grant_type: 'client_credentials',
+    client_id: OAUTH_CLIENT_ID,
+    client_secret: OAUTH_CLIENT_SECRET,
+    scope: 'tickets:read tickets:write users:read users:write macros:read'
+  });
+
+  cachedToken = response.data.access_token;
+  tokenExpiresAt = Date.now() + (response.data.expires_in * 1000) - TOKEN_REFRESH_BUFFER_MS;
+  return cachedToken;
+}
+
+function invalidateAccessToken() {
+  cachedToken = null;
+  tokenExpiresAt = 0;
+}
+
+// Helper function to create authenticated Zendesk API headers
+async function getZendeskHeaders() {
+  const token = await getAccessToken();
+  return {
+    'Content-Type': 'application/json',
+    'Authorization': `Bearer ${token}`
+  };
+}
+
+// Axios Interceptor for 401 retry handling
+axios.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const config = error.config;
+    const isUnauthorized = error.response && error.response.status === 401;
+    const isTokenEndpoint = config && config.url && config.url.includes('/oauth/tokens');
+
+    if (isUnauthorized && !isTokenEndpoint && config && !config._retriedOAuth) {
+      config._retriedOAuth = true;
+      invalidateAccessToken();
+      config.headers['Authorization'] = `Bearer ${await getAccessToken()}`;
+      return axios(config);
+    }
+    return Promise.reject(error);
+  }
+);
+
+// Extract contact information from ticket content
+function extractContactInfo(ticketContent) {
+  const \$ = cheerio.load(ticketContent);
+  const contactInfo = {
+    firstName: '',
+    lastName: '',
+    email: '',
+    phone: ''
+  };
+
+  try {
+    console.log('Raw ticket content preview:', ticketContent.substring(0, 500));
+
+    $('table tr').each((index, element) => {
+      const cells = $(element).find('td');
+      if (cells.length >= 2) {
+        const label = $(cells[0]).text().trim();
+        const value = $(cells).text().trim();
+        console.log(`Found table row: "${label}" = "${value}"`);
+        switch (label) {
+          case 'First Name':
+            contactInfo.firstName = value;
+            break;
+          case 'Last Name':
+            contactInfo.lastName = value;
+            break;
+          case 'Company Email':
+            contactInfo.email = value;
+            break;
+          case 'Phone':
+            contactInfo.phone = value;
+            break;
+        }
+      }
+    });
+
+    const firstNameMatch = ticketContent.match(/First\s+Name[:\s]+([^\s\n<]+)/i);
+    const lastNameMatch = ticketContent.match(/Last\s+Name[:\s]+([^\s\n<]+)/i);
+    const emailMatch = ticketContent.match(/(?:Company\s+Email|Email)[:\s]+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
+    const phoneMatch = ticketContent.match(/Phone[:\s]+([\d\-\+\(\)\s]+)/i);
+
+    if (firstNameMatch) contactInfo.firstName = firstNameMatch;
+    if (lastNameMatch) contactInfo.lastName = lastNameMatch;
+    if (emailMatch) contactInfo.email = emailMatch;
+    if (phoneMatch) contactInfo.phone = phoneMatch.trim();
+
+    if (!contactInfo.email) {
+      const emailPattern = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+      const emails = ticketContent.match(emailPattern);
+      if (emails && emails.length > 0) {
+        const userEmail = emails.find(email => 
+          !email.includes('elotouch.com') && 
+          !email.includes('zendesk.com') &&
+          !email.includes('noreply')
+        );
+        if (userEmail) {
+          contactInfo.email = userEmail;
+      
