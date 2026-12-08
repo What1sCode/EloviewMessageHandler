@@ -143,7 +143,7 @@ axios.interceptors.response.use(
 
 // Extract contact information from ticket content
 function extractContactInfo(ticketContent) {
-  const \$ = cheerio.load(ticketContent);
+  const $ = cheerio.load(ticketContent);
   const contactInfo = {
     firstName: '',
     lastName: '',
