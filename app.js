@@ -14,7 +14,7 @@ const ADMIN_SECRET = process.env.ADMIN_SECRET;
 const TARGET_TAG = process.env.TARGET_TAG || 'ev_new_message';
 const PROCESSED_TAG = 'ev_processed'; // Tag to mark tickets as processed
 
-// Updated to the new EV4 Account Approval process Macro ID 
+// Your new EV4 Account Approval process Macro ID
 const MACRO_ID = process.env.MACRO_ID || '45641587141911'; 
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID || '31112854673047'; // TS - NA/LATAM group ID
 
@@ -158,7 +158,7 @@ function extractContactInfo(ticketContent) {
       const cells = $(element).find('td');
       if (cells.length >= 2) {
         const label = $(cells[0]).text().trim();
-        const value = $(cells).text().trim();
+        const value = $(cells[1]).text().trim();
         console.log(`Found table row: "${label}" = "${value}"`);
         switch (label) {
           case 'First Name':
@@ -180,12 +180,12 @@ function extractContactInfo(ticketContent) {
     const firstNameMatch = ticketContent.match(/First\s+Name[:\s]+([^\s\n<]+)/i);
     const lastNameMatch = ticketContent.match(/Last\s+Name[:\s]+([^\s\n<]+)/i);
     const emailMatch = ticketContent.match(/(?:Company\s+Email|Email)[:\s]+([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
-    const phoneMatch = ticketContent.match(/Phone[:\s]+([\d\-\+\(\)\s]+)/i);
+    const phoneMatch = ticketContent.match(/Phone[:\s]+([\d\-\+\(\s]+)/i);
 
-    if (firstNameMatch) contactInfo.firstName = firstNameMatch;
-    if (lastNameMatch) contactInfo.lastName = lastNameMatch;
-    if (emailMatch) contactInfo.email = emailMatch;
-    if (phoneMatch) contactInfo.phone = phoneMatch.trim();
+    if (firstNameMatch) contactInfo.firstName = firstNameMatch[1];
+    if (lastNameMatch) contactInfo.lastName = lastNameMatch[1];
+    if (emailMatch) contactInfo.email = emailMatch[1];
+    if (phoneMatch) contactInfo.phone = phoneMatch[1].trim();
 
     if (!contactInfo.email) {
       const emailPattern = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
@@ -195,7 +195,4 @@ function extractContactInfo(ticketContent) {
           !email.includes('elotouch.com') && 
           !email.includes('zendesk.com') &&
           !email.includes('noreply')
-        );
-        if (userEmail) {
-          contactInfo.email = userEmail;
       
