@@ -19,6 +19,7 @@ const STARTING_MACRO_NOTE = 'Starting Macro: EV4 Authorization';
 const STARTING_MACRO_NOTE_PATTERN = /starting macro:\s*ev4 authori?zation/;
 const MACRO_ID = process.env.MACRO_ID || '45641587141911';
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID || '31112854673047';
+const ASSIGNEE_ID = Number.parseInt(process.env.ASSIGNEE_ID || '38125927825687', 10); // "Zendesk Agent"
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 
 const requiredEnvVars = {
@@ -272,7 +273,7 @@ async function updateTicketRequester(ticketId, userId) {
   const updateData = {
     ticket: {
       requester_id: userId,
-      assignee_id: null,
+      assignee_id: ASSIGNEE_ID,
       group_id: Number.parseInt(TARGET_GROUP_ID, 10),
       additional_tags: [PROCESSED_TAG],
       comment: {
@@ -333,8 +334,12 @@ async function applyMacro(ticketId, macroId) {
     )];
   }
 
+  // Always end assigned to "Zendesk Agent", even if the macro payload carries a different assignee.
+  payload.assignee_id = ASSIGNEE_ID;
+
   // Log a summary only: the full payload is ~500 lines and trips Railway's log rate limit.
   console.log(`Macro ${macroId} payload for ticket ${ticketId}: status=${payload.status}, ` +
+    `assignee=${payload.assignee_id}, group=${payload.group_id}, ` +
     `tags=${JSON.stringify(payload.tags)}, comment=${payload.comment ? (payload.comment.public ? 'public' : 'internal') : 'none'}`);
   const response = await axios.put(
     `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}.json`,
