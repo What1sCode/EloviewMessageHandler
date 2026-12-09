@@ -15,6 +15,8 @@ const TARGET_TAG = 'need_auth';
 const PENDING_AUTH_TAG = 'pending_auth';
 const PROCESSED_TAG = 'ev_processed';
 const STARTING_MACRO_NOTE = 'Starting Macro: EV4 Authorization';
+// Matches "Authorization" and the "Authorzation" typo used in the Zendesk trigger note.
+const STARTING_MACRO_NOTE_PATTERN = /starting macro:\s*ev4 authori?zation/;
 const MACRO_ID = process.env.MACRO_ID || '45641587141911';
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID || '31112854673047';
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
@@ -263,7 +265,7 @@ function isStartingMacroInternalNote(comment) {
   if (comment.public !== false) return false;
   const text = cheerio.load(comment.html_body || comment.body || '').text();
   const normalizedText = text.replace(/\s+/g, ' ').trim().toLowerCase();
-  return normalizedText.includes(STARTING_MACRO_NOTE.toLowerCase());
+  return STARTING_MACRO_NOTE_PATTERN.test(normalizedText);
 }
 
 async function updateTicketRequester(ticketId, userId) {
@@ -304,19 +306,40 @@ async function applyMacro(ticketId, macroId) {
     `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}/macros/${macroId}/apply.json`,
     { headers: await getZendeskHeaders() }
   );
-  const macroTicketChanges = previewResponse.data?.result?.ticket;
+  const result = previewResponse.data?.result;
+  const macroTicketChanges = result?.ticket;
 
   if (!macroTicketChanges || Object.keys(macroTicketChanges).length === 0) {
     throw new Error(`Zendesk returned no applicable changes for macro ${macroId}`);
   }
 
-  console.log('Zendesk calculated macro update payload:', JSON.stringify(macroTicketChanges, null, 2));
+  const payload = { ...macroTicketChanges };
+  // Zendesk returns the macro's comment separately from the ticket changes; include it so it posts.
+  if (result.comment && (result.comment.html_body || result.comment.body)) {
+    payload.comment = {
+      html_body: result.comment.html_body || result.comment.body,
+      public: result.comment.public
+    };
+  }
+
+  console.log('Zendesk calculated macro update payload:', JSON.stringify(payload, null, 2));
   const response = await axios.put(
     `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}.json`,
-    { ticket: macroTicketChanges },
+    { ticket: payload },
     { headers: await getZendeskHeaders() }
   );
   return response.data;
+}
+
+// Swap need_auth -> pending_auth without touching any other tags.
+async function markAuthPending(ticketId) {
+  const response = await axios.put(
+    `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}.json`,
+    { ticket: { remove_tags: [TARGET_TAG], additional_tags: [PENDING_AUTH_TAG] } },
+    { headers: await getZendeskHeaders() }
+  );
+  console.log(`Ticket ${ticketId}: removed "${TARGET_TAG}", added "${PENDING_AUTH_TAG}"`);
+  return response.data.ticket;
 }
 
 async function processTicket(ticketId) {
@@ -337,9 +360,8 @@ async function processTicket(ticketId) {
     if (tags.has(PENDING_AUTH_TAG)) {
       return { success: false, reason: `Ticket has ${PENDING_AUTH_TAG} tag` };
     }
-    if (tags.has(PROCESSED_TAG)) {
-      return { success: false, reason: 'Already processed' };
-    }
+    // ev_processed is no longer a gate: a run that fails after step 1 must be retryable.
+    // The need_auth -> pending_auth swap is what prevents double processing.
 
     const comments = await getTicketComments(ticketId);
     if (!comments.some(isStartingMacroInternalNote)) {
@@ -363,6 +385,9 @@ async function processTicket(ticketId) {
     if (macro.active === false) throw new Error(`Macro ${MACRO_ID} is inactive`);
     console.log(`Applying EV4 macro ${MACRO_ID} to ticket ${ticketId}`);
     await applyMacro(ticketId, MACRO_ID);
+
+    // Only after the macro succeeds: need_auth -> pending_auth
+    await markAuthPending(ticketId);
 
     return { success: true, ticketId, userId: user.id, userEmail: user.email, contactInfo, macroId: MACRO_ID };
   } catch (error) {
