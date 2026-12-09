@@ -11,7 +11,8 @@ const OAUTH_CLIENT_ID = process.env.ZENDESK_OAUTH_CLIENT_ID;
 const OAUTH_CLIENT_SECRET = process.env.ZENDESK_OAUTH_CLIENT_SECRET;
 const WEBHOOK_SECRET = process.env.ZENDESKEVM_WEBHOOK_SECRET;
 const ADMIN_SECRET = process.env.ADMIN_SECRET;
-const TARGET_TAG = process.env.TARGET_TAG || 'ev_new_message';
+const TARGET_TAG = process.env.TARGET_TAG || 'need_auth';
+const PENDING_AUTH_TAG = 'pending_auth';
 const PROCESSED_TAG = 'ev_processed'; // Tag to mark tickets as processed
 const MACRO_ID = process.env.MACRO_ID || '45641587141911';
 const TARGET_GROUP_ID = process.env.TARGET_GROUP_ID || '31112854673047'; // TS - NA/LATAM group ID
@@ -493,14 +494,22 @@ async function processTicket(ticketId) {
 
     const ticket = await getTicketDetails(ticketId);
     const tags = Array.isArray(ticket.tags) ? ticket.tags : [];
+    const normalizedTags = new Set(
+      tags.map(tag => String(tag).trim().toLowerCase().replace(/\s+/g, '_'))
+    );
 
-    if (!tags.includes(TARGET_TAG)) {
-      console.log(`Ticket ${ticketId} doesn't have ${TARGET_TAG} tag, skipping`);
-      return { success: false, reason: 'Missing target tag' };
+    if (normalizedTags.has(PENDING_AUTH_TAG)) {
+      console.log(`Ticket ${ticketId} has ${PENDING_AUTH_TAG}, skipping`);
+      return { success: false, reason: 'Pending authorization' };
     }
 
-    if (tags.includes(PROCESSED_TAG)) {
-      console.log(`Ticket ${ticketId} already has ${PROCESSED_TAG} tag, skipping`);
+    if (!normalizedTags.has(TARGET_TAG)) {
+      console.log(`Ticket ${ticketId} doesn't have ${TARGET_TAG}, skipping`);
+      return { success: false, reason: 'Missing required tag' };
+    }
+
+    if (normalizedTags.has(PROCESSED_TAG)) {
+      console.log(`Ticket ${ticketId} already has ${PROCESSED_TAG}, skipping`);
       return { success: false, reason: 'Already processed' };
     }
 
