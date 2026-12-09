@@ -322,7 +322,20 @@ async function applyMacro(ticketId, macroId) {
     };
   }
 
-  console.log('Zendesk calculated macro update payload:', JSON.stringify(payload, null, 2));
+  // Swap need_auth -> pending_auth (and mark ev_processed) in the same update as the macro.
+  // The macro payload carries the full tag list, so editing it here is atomic and can't be overwritten.
+  // (additional_tags / remove_tags are silently ignored on the single-ticket endpoint.)
+  if (Array.isArray(payload.tags)) {
+    payload.tags = [...new Set(
+      payload.tags
+        .filter(tag => String(tag).toLowerCase() !== TARGET_TAG)
+        .concat([PENDING_AUTH_TAG, PROCESSED_TAG])
+    )];
+  }
+
+  // Log a summary only: the full payload is ~500 lines and trips Railway's log rate limit.
+  console.log(`Macro ${macroId} payload for ticket ${ticketId}: status=${payload.status}, ` +
+    `tags=${JSON.stringify(payload.tags)}, comment=${payload.comment ? (payload.comment.public ? 'public' : 'internal') : 'none'}`);
   const response = await axios.put(
     `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}.json`,
     { ticket: payload },
@@ -331,15 +344,24 @@ async function applyMacro(ticketId, macroId) {
   return response.data;
 }
 
-// Swap need_auth -> pending_auth without touching any other tags.
-async function markAuthPending(ticketId) {
-  const response = await axios.put(
-    `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}.json`,
-    { ticket: { remove_tags: [TARGET_TAG], additional_tags: [PENDING_AUTH_TAG] } },
-    { headers: await getZendeskHeaders() }
-  );
-  console.log(`Ticket ${ticketId}: removed "${TARGET_TAG}", added "${PENDING_AUTH_TAG}"`);
-  return response.data.ticket;
+// Ensure need_auth -> pending_auth using the dedicated Tags API (fallback / verification).
+async function markAuthPending(ticketId, currentTags) {
+  const tags = (currentTags || []).map(tag => String(tag).toLowerCase());
+  if (!tags.includes(TARGET_TAG) && tags.includes(PENDING_AUTH_TAG)) {
+    console.log(`Ticket ${ticketId}: tags swapped "${TARGET_TAG}" -> "${PENDING_AUTH_TAG}"`);
+    return;
+  }
+
+  const headers = await getZendeskHeaders();
+  const tagsUrl = `${ZENDESK_DOMAIN}/api/v2/tickets/${ticketId}/tags.json`;
+  await axios.put(tagsUrl, { tags: [PENDING_AUTH_TAG, PROCESSED_TAG] }, { headers });
+  const response = await axios.delete(tagsUrl, { headers, data: { tags: [TARGET_TAG] } });
+
+  const finalTags = (response.data?.tags || []).map(tag => String(tag).toLowerCase());
+  if (finalTags.includes(TARGET_TAG) || !finalTags.includes(PENDING_AUTH_TAG)) {
+    throw new Error(`Tag swap failed on ticket ${ticketId}; tags now: ${finalTags.join(', ')}`);
+  }
+  console.log(`Ticket ${ticketId}: tags swapped "${TARGET_TAG}" -> "${PENDING_AUTH_TAG}" via Tags API`);
 }
 
 async function processTicket(ticketId) {
@@ -384,10 +406,10 @@ async function processTicket(ticketId) {
     if (!macro) throw new Error(`Macro ${MACRO_ID} not found or inaccessible`);
     if (macro.active === false) throw new Error(`Macro ${MACRO_ID} is inactive`);
     console.log(`Applying EV4 macro ${MACRO_ID} to ticket ${ticketId}`);
-    await applyMacro(ticketId, MACRO_ID);
+    const macroResponse = await applyMacro(ticketId, MACRO_ID);
 
-    // Only after the macro succeeds: need_auth -> pending_auth
-    await markAuthPending(ticketId);
+    // Only after the macro succeeds: confirm need_auth -> pending_auth (falls back to Tags API)
+    await markAuthPending(ticketId, macroResponse?.ticket?.tags);
 
     return { success: true, ticketId, userId: user.id, userEmail: user.email, contactInfo, macroId: MACRO_ID };
   } catch (error) {
