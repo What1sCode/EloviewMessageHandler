@@ -269,7 +269,15 @@ function isStartingMacroInternalNote(comment) {
   return STARTING_MACRO_NOTE_PATTERN.test(normalizedText);
 }
 
-async function updateTicketRequester(ticketId, userId) {
+async function updateTicketRequester(ticketId, userId, contactInfo) {
+  const noteBody = [
+    'Contact information processed and user assigned automatically for new approval process.',
+    '',
+    `First Name: ${contactInfo.firstName || '(not found)'}`,
+    `Last Name: ${contactInfo.lastName || '(not found)'}`,
+    `Email: ${contactInfo.email || '(not found)'}`
+  ].join('\n');
+
   const updateData = {
     ticket: {
       requester_id: userId,
@@ -277,7 +285,7 @@ async function updateTicketRequester(ticketId, userId) {
       group_id: Number.parseInt(TARGET_GROUP_ID, 10),
       additional_tags: [PROCESSED_TAG],
       comment: {
-        body: 'Contact information processed and user assigned automatically for new approval process.',
+        body: noteBody,
         public: false
       }
     }
@@ -405,7 +413,7 @@ async function processTicket(ticketId) {
 
     const user = await createUser(contactInfo);
     console.log(`Created/updated user: ${user.id} (${user.email})`);
-    await updateTicketRequester(ticketId, user.id);
+    await updateTicketRequester(ticketId, user.id, contactInfo);
 
     const macro = await verifyMacro(MACRO_ID);
     if (!macro) throw new Error(`Macro ${MACRO_ID} not found or inaccessible`);
