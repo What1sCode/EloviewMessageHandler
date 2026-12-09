@@ -269,8 +269,30 @@ function isStartingMacroInternalNote(comment) {
   return STARTING_MACRO_NOTE_PATTERN.test(normalizedText);
 }
 
+// Free/public email providers: these users can't be tied to an organization by domain.
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  'gmail.com', 'googlemail.com', 'yahoo.com', 'ymail.com', 'hotmail.com', 'outlook.com',
+  'live.com', 'msn.com', 'aol.com', 'icloud.com', 'me.com', 'mac.com', 'protonmail.com',
+  'proton.me', 'gmx.com', 'mail.com', 'zoho.com', 'yandex.com'
+]);
+
+function getPublicEmailDomain(email) {
+  const domain = String(email || '').split('@').pop().trim().toLowerCase();
+  return PUBLIC_EMAIL_DOMAINS.has(domain) ? domain : null;
+}
+
 async function updateTicketRequester(ticketId, userId, contactInfo) {
+  const publicDomain = getPublicEmailDomain(contactInfo.email);
+  const warningLines = publicDomain ? [
+    '⚠️ WARNING: PUBLIC EMAIL DOMAIN',
+    `This user signed up with @${publicDomain}, a free email provider, not a company domain. ` +
+      "The account can't be tied to an organization automatically and needs manual approval.",
+    "Before approving: confirm the customer's company and that they're an authorized Elo customer.",
+    ''
+  ] : [];
+
   const noteBody = [
+    ...warningLines,
     'Contact information processed and user assigned automatically for new approval process.',
     '',
     `First Name: ${contactInfo.firstName || '(not found)'}`,
